@@ -1,0 +1,257 @@
+The attention you have implemented is correct, but it would be painfully slow and memory-hungry in production. This lesson covers where the cost comes from and the three ideas every LLM serving stack relies on: the **KV cache**, **grouped-query attention** and **FlashAttention**. These are engineering topics as much as ML topics. They decide your GPU bill, your maximum context length and your latency.
+
+## Where the cost comes from
+
+Table 1 of *Attention Is All You Need* compares layer types ($n$ = sequence length, $d$ = width, $k$ = kernel size, $r$ = neighbourhood size):
+
+| Layer type | Complexity per layer | Sequential operations | Maximum path length |
+|---|---|---|---|
+| Self-attention | $O(n^2 \cdot d)$ | $O(1)$ | $O(1)$ |
+| Recurrent | $O(n \cdot d^2)$ | $O(n)$ | $O(n)$ |
+| Convolutional | $O(k \cdot n \cdot d^2)$ | $O(1)$ | $O(\log_k n)$ |
+| Self-attention (restricted) | $O(r \cdot n \cdot d)$ | $O(1)$ | $O(n/r)$ |
+
+Self-attention buys $O(1)$ sequential steps and $O(1)$ path length with $O(n^2)$ work. **Memory** is often the more painful part. A naive implementation materialises the $n \times n$ score matrix for every head. At $n = 32{,}768$ in fp16 that is $32768^2 \times 2$ bytes = **2 GiB per head, per sequence, per layer**, before the backward pass stores anything.
+
+## Prefill and decode: two very different workloads
+
+An LLM serves a request in two phases:
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant M as Model
+  participant KV as KV cache
+  C->>M: prompt (n tokens)
+  Note over M: PREFILL: all n tokens in parallel<br/>(large matmuls, compute-bound)
+  M->>KV: store K, V for every layer and position
+  M-->>C: first token (time to first token)
+  loop each new token
+    M->>M: DECODE: one token's q, k, v
+    KV-->>M: read all cached K, V
+    M->>KV: append this token's k, v
+    M-->>C: next token (time per output token)
+  end
+```
+
+- **Prefill** processes the whole prompt at once with large matrix multiplications. It is **compute-bound** and determines *time to first token* (TTFT).
+- **Decode** produces one token per step. Each step does little arithmetic but must stream all the model weights **and the entire KV cache** from GPU memory. It is **memory-bandwidth-bound** and determines *time per output token* (TPOT).
+
+## The KV cache
+
+In causal attention, the keys and values of past tokens **never change**: token 5's key does not depend on token 9. Without a cache, generating token $t$ would recompute keys and values for all $t-1$ previous tokens at every step. That is wasted, quadratic work. With a cache, each step computes $q, k, v$ for the **new** token only, appends $k$ and $v$, and attends over everything cached.
+
+### Implementation, with grouped-query attention built in
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class GQASelfAttention(nn.Module):
+    """Causal self-attention with a KV cache and grouped-query attention."""
+
+    def __init__(self, d_model: int, n_heads: int, n_kv_heads: int) -> None:
+        super().__init__()
+        assert d_model % n_heads == 0 and n_heads % n_kv_heads == 0
+        self.h, self.h_kv, self.d_head = n_heads, n_kv_heads, d_model // n_heads
+        self.wq = nn.Linear(d_model, n_heads * self.d_head, bias=False)
+        self.wk = nn.Linear(d_model, n_kv_heads * self.d_head, bias=False)  # fewer K heads
+        self.wv = nn.Linear(d_model, n_kv_heads * self.d_head, bias=False)  # fewer V heads
+        self.wo = nn.Linear(n_heads * self.d_head, d_model, bias=False)
+
+    def forward(self, x: torch.Tensor, cache: tuple[torch.Tensor, torch.Tensor] | None = None):
+        B, n, _ = x.shape
+        q = self.wq(x).view(B, n, self.h, self.d_head).transpose(1, 2)
+        k = self.wk(x).view(B, n, self.h_kv, self.d_head).transpose(1, 2)
+        v = self.wv(x).view(B, n, self.h_kv, self.d_head).transpose(1, 2)
+        if cache is not None:  # append the new positions to the cached past
+            k = torch.cat([cache[0], k], dim=2)  # (B, h_kv, past + n, d_head)
+            v = torch.cat([cache[1], v], dim=2)
+        past = k.shape[2] - n
+
+        # Each group of h / h_kv query heads shares one K/V head.
+        rep = self.h // self.h_kv
+        k_all, v_all = k.repeat_interleave(rep, dim=1), v.repeat_interleave(rep, dim=1)
+
+        # New query i sits at absolute position past + i: it may see keys 0 … past + i.
+        keep = torch.ones(n, past + n, dtype=torch.bool, device=x.device).tril(diagonal=past)
+        y = F.scaled_dot_product_attention(q, k_all, v_all, attn_mask=keep)
+        y = y.transpose(1, 2).reshape(B, n, self.h * self.d_head)
+        return self.wo(y), (k, v)  # cache stores the *un-repeated* K/V
+```
+
+The test that matters is that **cached decoding equals one full causal pass**:
+
+```python
+torch.manual_seed(0)
+attn = GQASelfAttention(d_model=64, n_heads=8, n_kv_heads=2).eval()
+x = torch.randn(1, 12, 64)
+
+full, _ = attn(x)                      # all 12 positions in one causal pass
+out, cache = attn(x[:, :8])            # prefill the 8-token "prompt"
+pieces = [out]
+for t in range(8, 12):                 # then decode one position at a time
+    y, cache = attn(x[:, t : t + 1], cache)
+    pieces.append(y)
+
+torch.testing.assert_close(torch.cat(pieces, dim=1), full, rtol=1e-5, atol=1e-5)
+print(cache[0].shape)  # torch.Size([1, 2, 12, 8]): only 2 KV heads are stored
+```
+
+In real generation the input at step $t$ is the embedding of the token sampled at step $t-1$. Here we feed fixed inputs only to prove equivalence. The mask uses `tril(diagonal=past)`, which aligns the causal mask to the **bottom-right**. `is_causal=True` aligns to the top-left, which would be wrong as soon as `past > 0`.
+
+<Callout type="warning" title="Position bugs with caches">
+Models with RoPE rotate $q$ and $k$ by their **absolute** position. With a cache, the new token's position is `past + i`, not `i`. Rotating cached-step queries as if they were at position 0 is a classic bug. It is silent and only degrades quality, especially on long generations.
+</Callout>
+
+### How big is the cache?
+
+$$
+\text{KV bytes} = 2 \times n_{\text{layers}} \times n_{\text{kv heads}} \times d_{\text{head}} \times \text{seq len} \times \text{batch} \times \text{bytes per element}
+$$
+
+The leading 2 is for keys **and** values. Take the shape of Mistral 7B from its official `config.json`: 32 layers, 32 query heads, **8 key/value heads**, hidden size 4096, so $d_{\text{head}} = 128$. In bf16:
+
+```python
+def kv_cache_bytes(n_layers, n_kv_heads, d_head, seq_len, batch=1, bytes_per_elem=2):
+    return 2 * n_layers * n_kv_heads * d_head * seq_len * batch * bytes_per_elem
+
+kv_cache_bytes(32, 8, 128, 1)            # 131072 bytes = 128 KiB per token
+kv_cache_bytes(32, 8, 128, 32_768) / 2**30   # 4.0 GiB for one 32K-token sequence
+kv_cache_bytes(32, 32, 128, 32_768) / 2**30  # 16.0 GiB if all 32 heads kept their own K/V
+```
+
+The cache grows linearly with context length **and** batch size. At serving scale it, not the weights, often decides how many concurrent requests fit on a GPU. Managing that memory well is the job of serving engines, for example vLLM's PagedAttention. That belongs to the *Model Serving* module.
+
+## MQA and GQA: sharing keys and values
+
+The cache formula has one knob the architecture controls: $n_{\text{kv heads}}$.
+
+```mermaid
+flowchart LR
+  subgraph MHA["MHA: 4 K/V heads"]
+    direction LR
+    a1["Q₁"] --> A1["K/V₁"]
+    a2["Q₂"] --> A2["K/V₂"]
+    a3["Q₃"] --> A3["K/V₃"]
+    a4["Q₄"] --> A4["K/V₄"]
+  end
+  subgraph GQA["GQA: 2 K/V heads"]
+    direction LR
+    b1["Q₁"] --> B1["K/V₁"]
+    b2["Q₂"] --> B1
+    b3["Q₃"] --> B2["K/V₂"]
+    b4["Q₄"] --> B2
+  end
+  subgraph MQA["MQA: 1 K/V head"]
+    direction LR
+    c1["Q₁"] --> C1["K/V"]
+    c2["Q₂"] --> C1
+    c3["Q₃"] --> C1
+    c4["Q₄"] --> C1
+  end
+```
+
+- **Multi-query attention** (Shazeer, 2019, [One Write-Head is All You Need](https://arxiv.org/abs/1911.02150)): all query heads share **one** key/value head. This shrinks the cache and the memory traffic per decode step by a factor of $h$. The cost is quality: the GQA paper's abstract notes that MQA "can lead to quality degradation".
+- **Grouped-query attention** (Ainslie et al., 2023, [GQA](https://arxiv.org/abs/2305.13245)): $g$ key/value heads, each shared by $h/g$ query heads. It sits between MHA ($g = h$) and MQA ($g = 1$) and gets close to MHA quality at close to MQA speed. The paper also describes *uptraining* existing MHA checkpoints into GQA using about 5% of the original pretraining compute.
+
+GQA is now the default in open models. Published configurations:
+
+| Model | Query heads | KV heads | Source |
+|---|---|---|---|
+| Mistral 7B | 32 | 8 | official `config.json` |
+| Llama 2 70B | 64 | 8 | Meta model card (only the 70B uses GQA) |
+| Llama 3 8B / 70B | 32 / 64 | 8 / 8 | Meta model card ("GQA is used for all models") |
+
+In PyTorch 2.5+, `F.scaled_dot_product_attention(..., enable_gqa=True)` accepts fewer K/V heads than query heads directly. The docs mark it experimental, and it requires the query head count to be a multiple of the KV head count. The `repeat_interleave` above is the portable equivalent.
+
+## FlashAttention: exact attention, less memory traffic
+
+A GPU has a small amount of very fast on-chip memory (SRAM) and a large amount of much slower memory (HBM). Standard attention writes the $n \times n$ score matrix to HBM, reads it back for the softmax, writes the probabilities, and reads them again for the multiplication by $V$. For realistic sizes the GPU spends most of its time **moving** that matrix, not computing it.
+
+[FlashAttention](https://arxiv.org/abs/2205.14135) (Dao et al., 2022) makes attention **IO-aware**, "accounting for reads and writes between levels of GPU memory". It uses **tiling** to keep work in SRAM:
+
+1. Split $Q$, $K$, $V$ into blocks that fit in SRAM.
+2. For each query block, stream key/value blocks through SRAM and compute partial scores.
+3. Combine the partial results with an **online softmax**, so the full $n \times n$ matrix is never written to HBM.
+4. In the backward pass, **recompute** the attention blocks from the saved output and softmax statistics instead of storing $O(n^2)$ intermediates. That is cheap, because the arithmetic is fast and the memory traffic it avoids was the bottleneck.
+
+It is **exact**, not an approximation. Memory becomes linear in $n$.
+
+### Online softmax: the trick that makes tiling possible
+
+Softmax needs the maximum and the sum over an entire row, but tiling only shows you one block at a time. The fix is to keep a running maximum $m$, a running denominator $\ell$ and an unnormalised output accumulator. Whenever a new block raises the maximum, rescale what you have so far:
+
+```python
+import numpy as np
+
+
+def attention_tiled(q, k, v, block=4):
+    n, d = q.shape
+    m = np.full((n, 1), -np.inf)          # running row maximum
+    l = np.zeros((n, 1))                  # running softmax denominator
+    acc = np.zeros((n, v.shape[1]))       # running un-normalised output
+    for start in range(0, k.shape[0], block):
+        kb, vb = k[start : start + block], v[start : start + block]
+        s = q @ kb.T / np.sqrt(d)                     # scores for this block only
+        m_new = np.maximum(m, s.max(axis=1, keepdims=True))
+        p = np.exp(s - m_new)
+        scale = np.exp(m - m_new)                     # re-base old stats on the new max
+        l = scale * l + p.sum(axis=1, keepdims=True)
+        acc = scale * acc + p @ vb
+        m = m_new
+    return acc / l
+
+
+rng = np.random.default_rng(0)
+q, k, v = rng.standard_normal((6, 8)), rng.standard_normal((10, 8)), rng.standard_normal((10, 8))
+s = q @ k.T / np.sqrt(8)
+w = np.exp(s - s.max(1, keepdims=True))
+reference = (w / w.sum(1, keepdims=True)) @ v
+assert np.allclose(attention_tiled(q, k, v, block=3), reference)
+```
+
+The result is identical to ordinary softmax attention, but at no point did we hold more than one `(n, block)` slice of scores. FlashAttention does this inside a single fused GPU kernel.
+
+### Successive versions
+
+| Version | What changed (per each paper's abstract) |
+|---|---|
+| [FlashAttention](https://arxiv.org/abs/2205.14135) (2022) | IO-aware exact attention with tiling between HBM and SRAM |
+| [FlashAttention-2](https://arxiv.org/abs/2307.08691) (2023) | Better work partitioning across GPU thread blocks and warps. FA-1 reached only 25–40% of peak FLOPs/s |
+| [FlashAttention-3](https://arxiv.org/abs/2407.08608) (2024) | Targets Hopper (H100): asynchrony via warp specialisation, interleaved matmul and softmax, FP8. Reports 1.5–2.0× over FA-2 on H100 |
+
+You rarely call these kernels directly. `F.scaled_dot_product_attention` picks a FlashAttention-2, memory-efficient, cuDNN or math backend automatically when the device, dtype and arguments allow it. You can restrict the choice with the `torch.nn.attention.sdpa_kernel()` context manager when debugging performance.
+
+## Beyond exact attention
+
+When even linear-memory exact attention is too slow, architectures trade exactness for reach:
+
+- **Sliding-window (local) attention:** each token attends only to the previous $w$ tokens, so per-layer cost is $O(n \cdot w)$ and the cache can be a rolling buffer. Stacked layers still pass information further back. Mistral 7B's model card lists sliding-window attention alongside GQA.
+- **Sparse patterns and linear-attention variants:** these replace or approximate the full score matrix. They are mostly research-grade or niche in production LLMs. Check each model card rather than assuming.
+
+<Callout type="interview">
+"How would you serve a 7B model with 32K context to many users?" Start from the numbers. Weights are about 14 GB in bf16. The KV cache is about 128 KiB per token with GQA, so about 4 GiB per full-length sequence. That means concurrency, not weights, is the constraint. Then discuss levers: GQA (already in the model), cache quantization, paged cache allocation, prefix sharing, limiting max context per tier, and separating prefill from decode capacity. This module gives you the first half of that answer. The *Model Serving* and *Cost Engineering* modules give you the rest.
+</Callout>
+
+<Exercise id="attn-ex-kv-cache">
+
+1. Implement `GQASelfAttention` with a KV cache from memory. Prove cached decoding equals a full causal pass for several `(n_heads, n_kv_heads)` pairs, including MHA (`n_kv_heads = n_heads`) and MQA (`n_kv_heads = 1`).
+2. Replace `repeat_interleave` with `enable_gqa=True` (PyTorch ≥ 2.5) and assert the outputs are unchanged.
+3. Benchmark generating 512 tokens with and without the cache on CPU or GPU and report tokens per second. Explain the gap using the prefill/decode model above.
+4. Write `kv_cache_bytes` and compute the cache for three open models of your choice, using numbers from their **official** `config.json` files. Record the source links in your notes.
+5. Implement `attention_tiled` and check it against your lesson 2 implementation for random shapes and block sizes, including a block size that does not divide the sequence length.
+
+</Exercise>
+
+## Summary
+
+- Attention is $O(n^2)$ in compute and, if implemented naively, in memory. Decode is memory-bandwidth-bound and prefill is compute-bound.
+- A KV cache stores past keys and values so each decode step costs $O(n)$. Its size is $2 \cdot L \cdot h_{kv} \cdot d_{\text{head}} \cdot n \cdot$ bytes, and it often limits concurrency.
+- MQA and GQA shrink the cache by sharing K/V heads. GQA (for example 32 query vs 8 KV heads in Mistral 7B) is the current default.
+- FlashAttention computes **exact** attention with tiling, online softmax and recomputation. It avoids materialising the $n \times n$ matrix in GPU HBM.
+- Use `F.scaled_dot_product_attention`, align causal masks correctly when caching, and apply positional rotations at absolute positions.
+
+When you have finished all five lessons and at least one exercise, take the **module exam** from the course page. It decides whether this module counts as *assessed* or *mastered*.

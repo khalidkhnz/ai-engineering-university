@@ -1,0 +1,146 @@
+Every large language model you will build on is a stack of attention layers. Before writing the equation, it is worth understanding the failure that attention was invented to fix. That failure still explains how attention behaves today: what it is good at, what it costs, and why later optimisations exist.
+
+## The problem: squeezing a sentence through one vector
+
+In 2014 the state of the art for machine translation was the **RNN encoder–decoder** (seq2seq). An encoder RNN reads the source sentence one token at a time and updates a hidden state $h_t$. When it finishes, its final hidden state $h_T$ becomes the *context vector* $c$. A decoder RNN is initialised from $c$ and generates the translation one token at a time.
+
+```mermaid
+flowchart LR
+  x1["x₁"] --> e1["h₁"]
+  x2["x₂"] --> e2["h₂"]
+  x3["x₃"] --> e3["h₃"]
+  xT["x_T"] --> eT["h_T"]
+  e1 --> e2 --> e3 -.-> eT
+  eT == "c = h_T (fixed size)" ==> d1["s₁"]
+  d1 --> d2["s₂"] --> d3["s₃"]
+  d1 --> y1["y₁"]
+  d2 --> y2["y₂"]
+  d3 --> y3["y₃"]
+```
+
+The design has a structural flaw. **Everything the decoder knows about the source must fit into one fixed-size vector**, whether the source has 5 tokens or 50. Long sentences degrade because:
+
+- **Capacity:** a vector of, say, 1,000 floats has to summarise arbitrarily long input.
+- **Recency bias:** information from early tokens must survive many nonlinear recurrent updates before it reaches $h_T$. Gradients flowing back to those tokens pass through the same long chain, so they vanish. LSTMs and GRUs soften this but do not remove it.
+- **No direct access:** when the decoder produces the word that translates token 3, it cannot look at token 3. It only sees whatever trace of token 3 survived in $c$.
+
+Bahdanau, Cho and Bengio named this precisely: the fixed-length vector is a *bottleneck*, and performance drops as sentences get longer.
+
+## The idea: let the decoder look back
+
+Their fix, in [Neural Machine Translation by Jointly Learning to Align and Translate](https://arxiv.org/abs/1409.0473), was simple to state. **Keep all the encoder states $h_1, \dots, h_T$, and at every decoding step compute a fresh, weighted summary of them.** The weights are learned, so the decoder decides at each step which source positions matter.
+
+For decoder step $i$ with previous decoder state $s_{i-1}$:
+
+$$
+e_{ij} = a(s_{i-1}, h_j) \qquad
+\alpha_{ij} = \frac{\exp(e_{ij})}{\sum_{k=1}^{T} \exp(e_{ik})} \qquad
+c_i = \sum_{j=1}^{T} \alpha_{ij} \, h_j
+$$
+
+- $e_{ij}$ is an **alignment score**: how relevant source position $j$ is to output step $i$.
+- $\alpha_{ij}$ are the **attention weights**: a softmax turns the scores into a probability distribution over source positions. They are non-negative and sum to 1.
+- $c_i$ is a **per-step context vector**: a convex combination (weighted average) of encoder states. It is different at every output step.
+
+Bahdanau's scoring function $a$ is a small feed-forward network, called **additive attention**:
+
+$$
+a(s_{i-1}, h_j) = v_a^\top \tanh(W_a s_{i-1} + U_a h_j)
+$$
+
+Luong, Pham and Manning ([2015](https://arxiv.org/abs/1508.04025)) compared simpler **multiplicative** scores, including the plain dot product $s^\top h$ and the "general" form $s^\top W_a h$. Dot-product scoring is one matrix multiplication, which is exactly what GPUs are best at. That is where the Transformer picked up the story.
+
+```mermaid
+sequenceDiagram
+  participant D as Decoder step i
+  participant S as Scorer a(·,·)
+  participant E as Encoder states h₁…h_T
+  D->>S: query = s_{i-1}
+  E->>S: keys = h₁…h_T
+  S-->>D: scores e_i1…e_iT
+  Note over D: softmax → weights α_i1…α_iT
+  E->>D: values = h₁…h_T
+  Note over D: c_i = Σ α_ij h_j
+  D->>D: predict y_i from s_i and c_i
+```
+
+<Callout type="insight">
+The path from any source token to any output step is now **one hop**: a weighted sum, not a chain of $T$ recurrent updates. Short paths mean strong gradients. The Transformer paper makes this argument formally, comparing the "maximum path length" of self-attention ($O(1)$) with recurrence ($O(n)$).
+</Callout>
+
+A bonus: the weights $\alpha_{ij}$ form an **alignment matrix** you can plot. It shows which source words each output word used. Be careful about over-reading such plots, though. Attention weights show where information was *read from*, not a faithful explanation of *why* the model produced an output.
+
+## Attention as a differentiable dictionary lookup
+
+Strip away the RNNs and a general pattern remains. It is the vocabulary the rest of this module uses.
+
+| Role | In Bahdanau's model | General meaning |
+|---|---|---|
+| **Query** $q$ | decoder state $s_{i-1}$ | "What am I looking for right now?" |
+| **Keys** $k_j$ | encoder states $h_j$ | "What does each item advertise about itself?" |
+| **Values** $v_j$ | encoder states $h_j$ | "What does each item actually hand over if selected?" |
+
+Compare that with a Python dictionary:
+
+```python
+# Hard lookup: exactly one key matches, you get exactly its value.
+memory = {"paris": "France", "tokyo": "Japan", "lima": "Peru"}
+memory["tokyo"]  # -> "Japan"
+```
+
+Attention is the **soft, differentiable** version:
+
+1. Compare the query with **every** key to get a similarity score.
+2. Normalise the scores with softmax so they sum to 1.
+3. Return the **weighted average of all values**.
+
+If one key matches overwhelmingly, the softmax puts almost all its weight there and you get (nearly) that key's value: a hard lookup. If several keys match partially, you get a blend. Every step is differentiable, so gradient descent can learn what the queries, keys and values should be.
+
+<Callout type="note" title="Why keys and values are separate">
+In Bahdanau's model, keys and values are the same vectors $h_j$. Separating them is a real gain in expressiveness. What makes an item *findable* (its key) need not be what it *contributes* (its value). Think of searching a library catalogue by title and subject (keys) but reading the book's contents (values). The Transformer computes keys and values with separate learned projections of the same input.
+</Callout>
+
+## From recurrent attention to "attention is all you need"
+
+Bahdanau attention was an add-on to an RNN. The RNN still processed tokens one at a time, so training could not be parallelised across sequence positions. In 2017 Vaswani et al. asked what happens if **attention is the only mechanism for mixing information between positions**:
+
+- Each layer lets every position attend to every other position of the **same** sequence. This is *self-attention*, covered in lesson 3.
+- Recurrence is gone, so a whole sequence is processed in parallel with large matrix multiplications.
+- Order information, which recurrence used to provide for free, has to be injected explicitly with positional encodings.
+
+The rest of this module builds that machine one piece at a time:
+
+```mermaid
+flowchart TD
+  A["Lesson 2: Scaled dot-product attention<br/>softmax(QKᵀ/√d_k)V"] --> B["Lesson 3: Self-attention<br/>Q, K, V from one sequence; masks; position"]
+  B --> C["Lesson 4: Multi-head attention<br/>h parallel heads + output projection"]
+  C --> D["Lesson 5: Attention at scale<br/>KV cache, GQA, FlashAttention"]
+  D --> E["Next module: the full Transformer block"]
+```
+
+## Common misconceptions
+
+<Callout type="warning" title="“Attention means the model understands what is important”">
+Attention weights are a mechanism for routing information, learned to reduce training loss. High weight on a token does not mean the model "considers it important" in a human sense. Treat attention maps as debugging hints, not explanations.
+</Callout>
+
+<Callout type="warning" title="“Attention replaced RNNs because it is more accurate”">
+The decisive practical advantages were **parallelism** (much faster training on GPUs) and **short paths** between distant tokens. The price is cost that grows quadratically with sequence length, which lesson 5 is about.
+</Callout>
+
+## Interview angle
+
+<Callout type="interview">
+"Why was attention introduced?" is a warm-up question. A strong answer has three beats: (1) the fixed-length context vector of seq2seq models was a bottleneck that hurt long inputs; (2) attention computes a *different* weighted sum of all encoder states at each decoding step, with learned weights; (3) this shortens gradient paths and, in Transformers, removes recurrence entirely, enabling parallel training. Expect the follow-up: "and what does it cost?" The answer is $O(n^2)$ in sequence length.
+</Callout>
+
+## Check yourself
+
+Before moving on, you should be able to answer these without notes:
+
+1. Why does a single context vector hurt translation quality on long sentences? Give two separate reasons.
+2. In $c_i = \sum_j \alpha_{ij} h_j$, why must the $\alpha_{ij}$ sum to one? What would happen to the scale of $c_i$ otherwise?
+3. What is the practical difference between additive and dot-product scoring?
+4. In your own words, what are queries, keys and values, and why might you want keys and values to differ?
+
+The next lesson turns this intuition into the exact equation used by every modern LLM, and derives the one constant in it that people most often get wrong.

@@ -1,0 +1,176 @@
+Lesson 2 treated $Q$, $K$ and $V$ as given. In a Transformer they are all computed from the **same** sequence. That is self-attention. This lesson covers how that works, the surprising fact that self-attention ignores word order, and the masks that control what each position may see. Masks are where most real-world attention bugs live.
+
+## Self-attention: one sequence, three projections
+
+Let $X \in \mathbb{R}^{n \times d_{\text{model}}}$ hold one embedding per token. Self-attention learns three weight matrices and projects $X$ three ways:
+
+$$
+Q = XW^Q,\quad K = XW^K,\quad V = XW^V, \qquad W^Q, W^K \in \mathbb{R}^{d_{\text{model}}\times d_k},\; W^V \in \mathbb{R}^{d_{\text{model}}\times d_v}
+$$
+
+$$
+\operatorname{SelfAttention}(X) = \operatorname{softmax}\!\left(\frac{XW^Q (XW^K)^\top}{\sqrt{d_k}}\right) XW^V
+$$
+
+Every token is simultaneously a **query** (what it is looking for), a **key** (how it can be found) and a **value** (what it contributes). After one layer, each token's representation has been updated with information gathered from the whole sequence.
+
+```mermaid
+flowchart TD
+  X["X: token embeddings (n × d_model)"] --> WQ["× W_Q"] --> Q["Q"]
+  X --> WK["× W_K"] --> K["K"]
+  X --> WV["× W_V"] --> V["V"]
+  Q --> ATT["softmax(QKᵀ/√d_k + mask)"]
+  K --> ATT
+  ATT --> MIX["× V"]
+  V --> MIX
+  MIX --> Y["contextualised tokens (n × d_v)"]
+```
+
+### Why not just use $X$ directly?
+
+Without projections, $Q = K = X$ and the score matrix $XX^\top$ is **symmetric**: token $a$ attends to $b$ exactly as much as $b$ attends to $a$. Each token's highest score is also usually itself, because $x \cdot x = \lVert x\rVert^2$. Separate $W^Q$ and $W^K$ make relevance **asymmetric**. A verb can learn to look for its subject without the subject having to look for the verb. A separate $W^V$ decouples what a token *advertises* from what it *contributes*.
+
+### Self-attention vs cross-attention
+
+| | Queries from | Keys and values from | Used in |
+|---|---|---|---|
+| **Self-attention** | sequence $X$ | the same $X$ | every encoder and decoder layer; all of a GPT model |
+| **Cross-attention** | decoder states | encoder outputs | encoder–decoder models (original Transformer, T5, Whisper) |
+
+Cross-attention is the direct descendant of Bahdanau attention from lesson 1. Decoder-only LLMs such as GPT, Llama and Mistral use **only** masked self-attention.
+
+## Self-attention is blind to order
+
+This surprises most people. Let $P$ be a permutation matrix that shuffles the rows of $X$. Then:
+
+$$
+\operatorname{SelfAttention}(PX) = P \cdot \operatorname{SelfAttention}(X)
+$$
+
+**Proof sketch.**
+
+1. The scores become $(PXW^Q)(PXW^K)^\top = P\,(XW^Q W^{K\top} X^\top)\,P^\top$. Both the rows and the columns of the score matrix get permuted.
+2. Row-wise softmax doesn't care about the order of entries within a row, and permuting rows just permutes outputs. So $\operatorname{softmax}(PSP^\top) = P\operatorname{softmax}(S)P^\top$.
+3. Multiplying by the permuted values gives $P A P^\top P X W^V = P A X W^V$, because $P^\top P = I$.
+
+The output is the same set of vectors, merely shuffled. Without extra information, "dog bites man" and "man bites dog" produce identical token representations. This property is called **permutation equivariance**. It is great for sets and fatal for language.
+
+<Callout type="insight">
+Recurrence and convolution get order "for free" from their structure. Attention trades that away for parallelism, so order must be **injected**. Every Transformer variant does this somehow.
+</Callout>
+
+### Putting position back: three families
+
+| Approach | How it works | Where you'll see it |
+|---|---|---|
+| **Sinusoidal absolute** | Add a fixed vector to each embedding: $PE_{(pos,2i)} = \sin(pos/10000^{2i/d})$, $PE_{(pos,2i+1)} = \cos(pos/10000^{2i/d})$ | original Transformer |
+| **Learned absolute** | Add a trained embedding per position index, up to a maximum length | GPT-2, BERT |
+| **RoPE** (rotary) | Rotate each 2-D pair of $q$ and $k$ components by an angle proportional to position. Then $q_m \cdot k_n$ depends only on the offset $m - n$ | most current open LLMs (Llama family, Mistral, Qwen) |
+| **ALiBi** | No position embeddings; add a fixed, head-specific linear penalty $-\,m_h\,\lvert i-j\rvert$ to the scores | designed to extrapolate to longer inputs than seen in training |
+
+RoPE and ALiBi act **inside attention**, on queries and keys or on the scores, rather than on the input embeddings. That is one reason they handle relative position, and in some cases longer contexts, better. The full derivations belong to the *Transformer Architecture* module. For now, remember that position is extra information that attention alone does not have.
+
+## Masks: controlling who sees whom
+
+A mask removes some query–key pairs **before** the softmax by setting their scores to $-\infty$. Then $e^{-\infty} = 0$, so those keys get exactly zero weight and the remaining weights still sum to 1.
+
+### Causal (look-ahead) masks
+
+A decoder-only LLM is trained on next-token prediction for **every position at once**: position $t$ predicts token $t+1$. If position $t$ could attend to position $t+1$, it could simply copy the answer. Training loss would collapse toward zero while the model learned nothing useful for generation.
+
+The causal mask allows key $j$ for query $i$ only when $j \le i$, giving a lower-triangular pattern:
+
+```mermaid
+flowchart LR
+  subgraph "Causal mask, n = 4 (✓ = may attend)"
+    direction TB
+    r1["q₁: ✓ · · ·"]
+    r2["q₂: ✓ ✓ · ·"]
+    r3["q₃: ✓ ✓ ✓ ·"]
+    r4["q₄: ✓ ✓ ✓ ✓"]
+  end
+```
+
+Because of this mask, one forward pass over a length-$n$ sequence trains $n$ next-token predictions in parallel. This is called **teacher forcing**, and it is a big part of why Transformers train so efficiently.
+
+### Padding masks
+
+Batches contain sequences of different lengths, padded to a common length with a `<pad>` token. Pad positions must not be attended to **as keys**, or real tokens would mix in garbage. Outputs *at* pad positions (pad queries) are garbage too, but the loss ignores them.
+
+Combined masks are a logical AND: a query may attend to a key only if the key is real **and** not in the future.
+
+```python
+import numpy as np
+
+
+def causal_mask(n: int) -> np.ndarray:
+    return np.tril(np.ones((n, n), dtype=bool))  # True = may attend
+
+
+def padding_mask(lengths: list[int], n: int) -> np.ndarray:
+    # (batch, 1, n): broadcast over the query axis, masks keys only
+    return (np.arange(n)[None, :] < np.array(lengths)[:, None])[:, None, :]
+
+
+lengths = [4, 2]                      # second sequence has 2 real tokens, 2 pads
+mask = causal_mask(4)[None] & padding_mask(lengths, 4)
+print(mask[1].astype(int))
+# [[1 0 0 0]
+#  [1 1 0 0]
+#  [1 1 0 0]   <- query 3 is a pad: it still sees real keys only
+#  [1 1 0 0]]
+```
+
+### The NaN trap: fully masked rows
+
+If a query row has **every** key masked, softmax computes $0/0$:
+
+```python
+scores = np.array([-np.inf, -np.inf, -np.inf])
+np.exp(scores) / np.exp(scores).sum()   # array([nan, nan, nan])
+```
+
+When does this happen? A classic case is **left padding combined with a causal mask**. The first query of a left-padded sequence can only see key 0, which is a pad. Its output becomes NaN. It sits at a pad position, so the loss ignores it, but in the **next layer** that NaN is a value vector. Attention multiplies it by a weight of exactly zero, and $0 \times \text{NaN} = \text{NaN}$ in IEEE arithmetic. The NaN leaks into real tokens, and the whole batch's loss becomes NaN.
+
+Defences, in rough order of preference:
+
+1. Make sure every query has at least one valid key. With left padding, let pad queries attend to themselves.
+2. Use a large finite negative number (for example `torch.finfo(dtype).min`) instead of $-\infty$, so the row becomes uniform instead of NaN.
+3. Zero out the outputs of fully masked rows explicitly after the softmax.
+
+<Callout type="danger" title="Mask polarity differs between PyTorch APIs">
+In `F.scaled_dot_product_attention`, a boolean `attn_mask` uses **True = take part in attention**. In `nn.MultiheadAttention`, `key_padding_mask` uses **True = ignore this key**, and a boolean `attn_mask` there also uses True for "not allowed". Mixing the two up silently inverts your mask. The model then attends *only* to padding, or *only* to the future. Name your mask variables by meaning (`keep`, `allowed`, `is_pad`), never just `mask`.
+</Callout>
+
+### Causal masking in PyTorch
+
+```python
+import torch
+import torch.nn.functional as F
+
+q = k = v = torch.randn(2, 8, 4, 16)  # (batch, heads, seq, head_dim)
+out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+```
+
+Two documented details matter in practice:
+
+- You **cannot** pass both `attn_mask` and `is_causal=True`; that raises an error. To combine causal and padding masks, build one explicit boolean mask.
+- When the query length $L$ differs from the key length $S$, `is_causal=True` uses **upper-left** alignment. During decoding with a cache, one new query ($L = 1$) should see all $S$ cached keys. Upper-left alignment would let it see **only the first key**. For single-token decode steps, pass no causal mask at all. Every cached key is already in the past.
+
+<Exercise id="attn-ex-causal-mask">
+
+1. Extend your NumPy attention with `causal: bool` and `lengths: list[int] | None` arguments that build and combine masks internally.
+2. **Property test for causality:** for random inputs, change only the tokens after position $t$ and assert that outputs $0..t$ are unchanged, for every $t$. This test is strong evidence that your mask works, and it catches off-by-one errors (`np.tril(..., k=1)`) instantly.
+3. Reproduce the NaN trap with left padding and a causal mask. Then fix it two different ways and test both.
+4. Show permutation equivariance numerically: with no mask and no positional encoding, assert that `attn(X[perm]) == attn(X)[perm]`.
+
+</Exercise>
+
+<KnowledgeCheck id="attn-check-masking" />
+
+## Summary
+
+- Self-attention projects one sequence into queries, keys and values with separate learned matrices. Cross-attention takes queries from one sequence and keys and values from another.
+- Self-attention is permutation-equivariant. Position must be injected with absolute encodings, RoPE or ALiBi.
+- Causal masks enable parallel next-token training, and padding masks hide pad keys. Combine them with AND.
+- A fully masked row turns into NaN, and $0 \times \text{NaN}$ spreads it to real tokens in the next layer. Check mask polarity for every API you use.

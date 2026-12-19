@@ -1,0 +1,221 @@
+This is the most important equation in modern AI engineering:
+
+$$
+\operatorname{Attention}(Q, K, V) = \operatorname{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}}\right) V
+$$
+
+By the end of this lesson you should be able to state the shape of every symbol, compute it by hand, explain the $\sqrt{d_k}$, and implement it in a way that does not overflow.
+
+## The equation, piece by piece
+
+Take $n$ queries, and $m$ key–value pairs:
+
+| Symbol | Shape | Meaning |
+|---|---|---|
+| $Q$ | $n \times d_k$ | one query vector per row (per position asking) |
+| $K$ | $m \times d_k$ | one key per row (per position being looked up) |
+| $V$ | $m \times d_v$ | one value per row; row $j$ belongs to key $j$ |
+| $S = QK^\top / \sqrt{d_k}$ | $n \times m$ | $S_{ij}$ = similarity of query $i$ with key $j$ |
+| $A = \operatorname{softmax}(S)$ | $n \times m$ | softmax **along each row**, so each row sums to 1 |
+| $O = AV$ | $n \times d_v$ | row $i$ = weighted average of value rows, weights from $A_{i,:}$ |
+
+Queries and keys must share a dimension $d_k$ because they are compared by dot product. Values can have a different width $d_v$. In self-attention (next lesson) $n = m$, but nothing in the equation requires it. In cross-attention the decoder's $n$ queries attend over the encoder's $m$ positions.
+
+```mermaid
+flowchart LR
+  Q["Q (n×d_k)"] --> MM1(("matmul"))
+  K["K (m×d_k)"] -- "transpose" --> MM1
+  MM1 --> SC["÷ √d_k"]
+  SC --> MK["mask (optional)"]
+  MK --> SM["softmax over keys (row-wise)"]
+  SM --> MM2(("matmul"))
+  V["V (m×d_v)"] --> MM2
+  MM2 --> O["O (n×d_v)"]
+```
+
+This is exactly Figure 2 (left) of [Attention Is All You Need](https://arxiv.org/abs/1706.03762): MatMul → Scale → Mask (opt.) → SoftMax → MatMul.
+
+### Why a dot product?
+
+For vectors of similar length, $q \cdot k = \lVert q \rVert \lVert k \rVert \cos\theta$ is large when they point the same way. The model *learns* projections that make "relevant" pairs align. Computing all $n \times m$ dot products at once is a single matrix multiplication, $QK^\top$, which is the operation GPUs are built for. That efficiency is the whole reason dot-product attention won over the additive form.
+
+### Why softmax?
+
+Softmax turns arbitrary real scores into positive weights that sum to one:
+
+$$
+\operatorname{softmax}(s)_j = \frac{e^{s_j}}{\sum_k e^{s_k}}
+$$
+
+Each output row is then a **convex combination** of value vectors. It stays "inside" the span of the values and its scale does not grow with the number of keys. Softmax is also *smooth*: it behaves like a differentiable `argmax`. Large score gaps make it nearly one-hot; small gaps make it nearly uniform.
+
+## Worked example by hand
+
+Three tokens, $d_k = d_v = 2$. Use the same matrix for queries and keys:
+
+$$
+Q = K = \begin{bmatrix}1 & 0\\ 0 & 1\\ 1 & 1\end{bmatrix},\qquad
+V = \begin{bmatrix}10 & 0\\ 0 & 10\\ 5 & 5\end{bmatrix}
+$$
+
+**Step 1: raw scores** $QK^\top$:
+
+$$
+QK^\top = \begin{bmatrix}1 & 0 & 1\\ 0 & 1 & 1\\ 1 & 1 & 2\end{bmatrix}
+$$
+
+**Step 2: scale** by $1/\sqrt{2} \approx 0.7071$. Row 1 becomes $[0.7071,\; 0,\; 0.7071]$.
+
+**Step 3: softmax row 1.** $e^{0.7071} \approx 2.028$ and $e^0 = 1$, so the weights are $2.028/5.056,\ 1/5.056,\ 2.028/5.056 \approx [0.401,\ 0.198,\ 0.401]$.
+
+**Step 4: weighted sum of values** for row 1:
+
+$$
+0.401\,[10, 0] + 0.198\,[0, 10] + 0.401\,[5, 5] \approx [6.02,\ 3.98]
+$$
+
+Doing all three rows gives:
+
+| Query | Scaled scores | Weights $A_{i,:}$ | Output $O_i$ |
+|---|---|---|---|
+| 1 | [0.707, 0, 0.707] | [0.401, 0.198, 0.401] | [6.02, 3.98] |
+| 2 | [0, 0.707, 0.707] | [0.198, 0.401, 0.401] | [3.98, 6.02] |
+| 3 | [0.707, 0.707, 1.414] | [0.248, 0.248, 0.503] | [5.00, 5.00] |
+
+Query 1 "looks like" keys 1 and 3, so its output leans toward their values. Query 3 matches itself most strongly. Recompute one row yourself; the numbers come from the code below.
+
+## Why divide by √d_k?
+
+This is the most-asked attention interview question. The paper's own wording (§3.2.1):
+
+> "We suspect that for large values of $d_k$, the dot products grow large in magnitude, pushing the softmax function into regions where it has extremely small gradients. To counteract this effect, we scale the dot products by $\frac{1}{\sqrt{d_k}}$."
+
+### The variance argument
+
+Footnote 4 of the paper gives the reasoning. Suppose the components $q_i, k_i$ are independent with mean 0 and variance 1. Each product $q_i k_i$ then has mean 0 and variance $\mathbb{E}[q_i^2]\,\mathbb{E}[k_i^2] = 1$. A dot product sums $d_k$ independent such terms:
+
+$$
+q \cdot k = \sum_{i=1}^{d_k} q_i k_i, \qquad \mathbb{E}[q\cdot k] = 0, \qquad \operatorname{Var}(q \cdot k) = d_k
+$$
+
+So the **standard deviation of the scores grows like $\sqrt{d_k}$**. Dividing by $\sqrt{d_k}$ brings the variance back to 1 whatever the head size. A quick simulation with Gaussian vectors agrees: the sample variance of $q\cdot k$ comes out at about 4, 64 and 500 for $d_k$ = 4, 64 and 512.
+
+### Why large scores are bad: softmax saturation
+
+The softmax Jacobian is
+
+$$
+\frac{\partial \,\operatorname{softmax}(s)_i}{\partial s_j} = p_i(\delta_{ij} - p_j)
+$$
+
+If one score is much larger than the others, $p \approx$ one-hot. Then every entry of the Jacobian is close to 0: either $p_i \approx 0$, or $p_i \approx 1$ and $(1 - p_i) \approx 0$. Gradients barely flow back into $Q$ and $K$, so the projections that produce them learn slowly. With $d_k = 512$ and unscaled scores of standard deviation about 22, a row of scores is almost always dominated by its maximum. Attention degenerates into a brittle hard lookup early in training.
+
+<Callout type="insight">
+Scaling is equivalent to running softmax at a **temperature** of $\sqrt{d_k}$. It does not change *which* key wins; it controls *how sharply* it wins. The paper also notes that without scaling, additive attention beats dot-product attention for large $d_k$. Scaling is what makes the fast variant competitive.
+</Callout>
+
+<Callout type="warning">
+The argument assumes unit-variance components. Real activations are not exactly that, which is why the paper says "we suspect" rather than "we prove". Some architectures add extra normalisation on queries and keys (often called QK-norm) to control score magnitudes during large-scale training. Treat $1/\sqrt{d_k}$ as the default, not a law of nature. PyTorch exposes a `scale` argument for exactly this reason.
+</Callout>
+
+## Implementation from scratch (NumPy)
+
+Two details separate a toy implementation from a correct one:
+
+1. **Numerical stability.** `exp(1000)` overflows to `inf`. Softmax is unchanged by subtracting a constant from every score in a row: $\frac{e^{s_j - c}}{\sum_k e^{s_k - c}} = \frac{e^{s_j}}{\sum_k e^{s_k}}$. So subtract the row maximum first, which makes the largest exponent $e^0 = 1$.
+2. **Batching.** Real inputs have leading batch (and later, head) dimensions. Use `swapaxes(-1, -2)` and `@`, which broadcast over leading dimensions, instead of `.T`, which reverses *all* axes.
+
+```python
+import numpy as np
+
+
+def softmax(x: np.ndarray, axis: int = -1) -> np.ndarray:
+    x = x - x.max(axis=axis, keepdims=True)  # stability: largest exponent is e^0
+    e = np.exp(x)
+    return e / e.sum(axis=axis, keepdims=True)
+
+
+def scaled_dot_product_attention(
+    q: np.ndarray,  # (..., n, d_k)
+    k: np.ndarray,  # (..., m, d_k)
+    v: np.ndarray,  # (..., m, d_v)
+    mask: np.ndarray | None = None,  # broadcastable to (..., n, m); True = may attend
+) -> tuple[np.ndarray, np.ndarray]:
+    d_k = q.shape[-1]
+    scores = q @ k.swapaxes(-1, -2) / np.sqrt(d_k)  # (..., n, m)
+    if mask is not None:
+        scores = np.where(mask, scores, -np.inf)
+    weights = softmax(scores, axis=-1)  # normalise over keys, NOT queries
+    return weights @ v, weights  # (..., n, d_v), (..., n, m)
+
+
+q = k = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+v = np.array([[10.0, 0.0], [0.0, 10.0], [5.0, 5.0]])
+out, w = scaled_dot_product_attention(q, k, v)
+print(np.round(w, 3))    # [[0.401 0.198 0.401] [0.198 0.401 0.401] [0.248 0.248 0.503]]
+print(np.round(out, 2))  # [[6.02 3.98] [3.98 6.02] [5.   5.  ]]
+assert np.allclose(w.sum(axis=-1), 1.0)
+```
+
+<Callout type="warning" title="The most common attention bug">
+`softmax(scores, axis=-2)` normalises over **queries** instead of keys. Nothing crashes and the shapes are identical. The model simply learns worse, or not at all. Always assert that `weights.sum(-1)` is all ones in your tests.
+</Callout>
+
+## Framework implementation (PyTorch)
+
+PyTorch ships a fused implementation, `torch.nn.functional.scaled_dot_product_attention` (SDPA). As of the 2.x documentation its signature is:
+
+```python
+torch.nn.functional.scaled_dot_product_attention(
+    query, key, value,
+    attn_mask=None, dropout_p=0.0, is_causal=False,
+    scale=None,        # keyword-only; default 1/sqrt(query.size(-1))
+    enable_gqa=False,  # added in PyTorch 2.5 (experimental)
+)
+```
+
+It expects tensors shaped `(..., L, E)` for queries and `(..., S, E)` for keys, with heads as a leading dimension. It dispatches to an optimised kernel when it can: FlashAttention-2, a memory-efficient kernel, cuDNN attention, or a plain C++ "math" fallback, depending on device, dtype and arguments. Cross-checking your implementation against it is a good habit:
+
+```python
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+rng = np.random.default_rng(0)
+q, k, v = (rng.standard_normal((2, 5, 16)) for _ in range(3))  # (batch, seq, d_k)
+
+ours, _ = scaled_dot_product_attention(q, k, v)
+ref = F.scaled_dot_product_attention(*(torch.from_numpy(x) for x in (q, k, v)))
+assert np.allclose(ours, ref.numpy(), atol=1e-6)
+```
+
+Two details to remember from the docs:
+
+- A **boolean `attn_mask`** uses `True` to mean "this position **takes part** in attention". A **float** mask is *added* to the scores.
+- **Dropout is always applied** if `dropout_p > 0`, even in `eval()` mode. Pass `dropout_p=0.0` at inference yourself.
+
+## Production and performance notes
+
+- **Cost.** $QK^\top$ is $n \times m \times d_k$ multiply–adds, and $AV$ is $n \times m \times d_v$. The $n \times m$ score matrix is the reason attention is quadratic in sequence length. Lesson 5 is about living with that.
+- **Precision.** In fp16 the largest finite value is 65,504, so unscaled scores and naive exponentials overflow quickly. Fused kernels accumulate softmax statistics in fp32 internally. If you hand-roll attention in reduced precision, upcast the scores before softmax.
+- **Determinism.** Fused GPU kernels may not be bitwise deterministic. Compare against references with tolerances (`atol`), never `==`.
+
+<Exercise id="attn-ex-numpy-sdpa">
+
+Build these, in your own repository:
+
+1. A batched `scaled_dot_product_attention(q, k, v, mask=None)` in NumPy, as above but written from memory.
+2. Tests: rows of weights sum to 1; output matches `torch.nn.functional.scaled_dot_product_attention` for random inputs with `atol=1e-6`; shapes are correct when `n != m` and `d_v != d_k`.
+3. **The scaling experiment.** For $d_k \in \{8, 64, 512\}$, draw random unit-variance $q$ and a set of 32 keys. Plot or print the maximum softmax weight per row with and without the $1/\sqrt{d_k}$ scale, averaged over 1,000 trials. Explain the trend in two sentences.
+4. **Stability check.** Multiply all scores by 1,000 and confirm your softmax still returns finite values, while a naive `np.exp(x) / np.exp(x).sum()` returns `nan`.
+
+</Exercise>
+
+<KnowledgeCheck id="attn-check-sdpa" />
+
+## Summary
+
+- Attention computes, for each query, a softmax-weighted average of value vectors. The weights come from scaled query–key dot products.
+- Shapes: $(n\times d_k)(d_k \times m) \to n\times m$ weights, then $(n\times m)(m \times d_v) \to n\times d_v$.
+- $1/\sqrt{d_k}$ keeps the score variance near 1, which keeps softmax out of its saturated, near-zero-gradient regime.
+- Implement softmax with the max-subtraction trick, normalise over the **key** axis, and test against a reference with tolerances.
