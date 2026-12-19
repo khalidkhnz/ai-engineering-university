@@ -147,7 +147,7 @@ This is a suggestion; the choice is yours. Continuing the transformer arc keeps 
 - [ ] Spaced-repetition revision queue, built from wrong answers and old attempts.
 - [ ] Glossary term tooltips inside lessons.
 - [ ] Interactive React Flow roadmap. The Mermaid dependency graph exists; add React Flow only if it adds clear value.
-- [ ] Deployment target (GitHub Pages or Vercel). Undecided, so it runs locally for now.
+- [x] Deployed on Vercel (project `ai-engineering-university`, git-connected: pushing `main` deploys production) at https://learn.khalidkhnz.in.
 - [ ] CI: a GitHub Actions workflow running `pnpm check` and the Playwright tests.
 - [ ] Backend sync (Node/PostgreSQL/auth): swap the implementation behind `src/repositories/interfaces`.
 
